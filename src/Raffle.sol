@@ -21,6 +21,11 @@ contract Raffle is VRFConsumerBaseV2Plus {
     error Raffle__SendMoreETHToEnterRaffle();
     error Raffle__TransferFailed();
     error Raffle__RaffleNotOpen();
+    error Raffle__UpkeepNotNeeded(
+        uint256 balance,
+        uint256 playersLength,
+        uint256 raffleState
+    );
 
     /**type declarations */
     enum RaffleState {
@@ -34,8 +39,8 @@ contract Raffle is VRFConsumerBaseV2Plus {
     uint256 private immutable I_ENTRANCE_FEE;
     uint256 private immutable I_INTERVAL;
     bytes32 private immutable I_KEY_HASH;
-    uint64 private immutable I_SUBSCRIPTION_ID;
-    uint32 private immutable I_CALL_BACK_GASLIMIT = 100000;
+    uint256 private immutable I_SUBSCRIPTION_ID;
+    uint32 private immutable I_CALL_BACK_GASLIMIT;
     address payable[] private sPlayers;
     uint256 private sLastTimeStamp;
     address private sRecentWinner;
@@ -44,13 +49,15 @@ contract Raffle is VRFConsumerBaseV2Plus {
     /** events */
 
     event RaffleEntered(address indexed player);
+    event WinnerPicked(address indexed winner);
+    event ReuqestedRaffleWinner(uint256 indexed requestId);
 
     constructor(
         uint256 entranceFee,
         uint256 interval,
         address vrfCoordinator,
         bytes32 gasLane,
-        uint64 subscriptionId,
+        uint256 subscriptionId,
         uint32 callbackGasLimit
     ) VRFConsumerBaseV2Plus(vrfCoordinator) {
         //@dev The Duration of the lottery in seconds
@@ -77,13 +84,39 @@ contract Raffle is VRFConsumerBaseV2Plus {
         emit RaffleEntered(msg.sender);
     }
 
-    function pickWinner() external {
+    //When should the winner be picked?
+    /**
+     * @dev This is the function that the Chainlink Keeper nodes call to check if it's time to pick a winner.
+     * The following should be true for this to return true:
+     * 1. The time interval should have passed between raffle runs.
+     * 2. the lottery is open
+     * 3. the contract should have ETH
+     * 4. implicitly, your subscription should be funded with LINK
+     */
+
+    function checkUpkeep(
+        bytes memory /* checkData */
+    ) public view returns (bool upkeepNeeded, bytes memory /* performData */) {
+        bool isOpen = (sRaffleState == RaffleState.OPEN);
+        bool timePassed = ((block.timestamp - sLastTimeStamp) > I_INTERVAL);
+        bool hasPlayers = (sPlayers.length > 0);
+        bool hasBalance = (address(this).balance > 0);
+        upkeepNeeded = (isOpen && timePassed && hasPlayers && hasBalance);
+        return (upkeepNeeded, "0x0");
+    }
+
+    function performUpkeep(bytes calldata /* performData */) external {
         // Logic to pick a winner using Chainlink VRF
 
-        if ((block.timestamp - sLastTimeStamp) < I_INTERVAL) {
-            revert Raffle__RaffleNotOpen();
+        bool upkeepNeeded;
+        (upkeepNeeded, ) = checkUpkeep("");
+        if (!upkeepNeeded) {
+            revert Raffle__UpkeepNotNeeded(
+                address(this).balance,
+                sPlayers.length,
+                uint256(sRaffleState)
+            );
         }
-
         sRaffleState = RaffleState.CALCULATING;
         VRFV2PlusClient.RandomWordsRequest memory request = VRFV2PlusClient
             .RandomWordsRequest({
@@ -98,32 +131,50 @@ contract Raffle is VRFConsumerBaseV2Plus {
                 )
             });
         uint256 requestId = s_vrfCoordinator.requestRandomWords(request);
+        emit ReuqestedRaffleWinner(requestId);
     }
 
+    //CEI: Checks, Effects, Interactions pattern.
     function fulfillRandomWords(
-        uint256 requestId,
+        uint256 /*requestId*/,
         uint256[] calldata randomWords
     ) internal override {
+        //checks
+
+        //effect (Interal contract state changes)
         uint256 indexOfWinner = randomWords[0] % sPlayers.length;
         address payable recentWinner = sPlayers[indexOfWinner];
         sRecentWinner = recentWinner;
-
         sRaffleState = RaffleState.OPEN;
         sPlayers = new address payable[](0); // reset old array to blank new array
         sLastTimeStamp = block.timestamp;
+        emit WinnerPicked(recentWinner);
 
+        //interactions (External contract interactions)
         (bool success, ) = recentWinner.call{value: address(this).balance}("");
         if (!success) {
             revert Raffle__TransferFailed();
         }
-
-        // Reset the raffle
-        sPlayers = new address payable[](0);
-        sLastTimeStamp = block.timestamp;
     }
 
     /**getter functions*/
     function getEntranceFee() external view returns (uint256) {
         return I_ENTRANCE_FEE;
+    }
+
+    function getRaffleState() external view returns (RaffleState) {
+        return sRaffleState;
+    }
+
+    function getPlayer(uint256 index) external view returns (address) {
+        return sPlayers[index];
+    }
+
+    function getLastTimeStamp() external view returns (uint256) {
+        return sLastTimeStamp;
+    }
+
+    function getRecentWinner() external view returns (address) {
+        return sRecentWinner;
     }
 }
